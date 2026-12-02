@@ -94,9 +94,12 @@ static Color AverageFrameColorHSV(Mat<Vec3b> image)
 
     var indexer = image.GetIndexer();
 
-    for (int y = 0; y < image.Height; y++)
+    int height = image.Height;
+    int width = image.Width;
+
+    for (int y = 0; y < height; y++)
     {
-        for (int x = 0; x < image.Width; x++)
+        for (int x = 0; x < width; x++)
         {
             Vec3b pixel = indexer[y, x];
             var (h, s, v) = ColorHelp.RGBtoHSV(pixel.Item2, pixel.Item1, pixel.Item0);
