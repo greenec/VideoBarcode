@@ -9,12 +9,12 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
     <PackageReference Include="OpenCvSharp5" Version="5.1.0.20261125" />
     <PackageReference Include="OpenCvSharp5.runtime.win" version="5.1.0.20261125" />
     <PackageReference Include="OpenCvSharp5.runtime.osx.arm64" Version="5.1.0.20261125" />
     <PackageReference Include="OpenCvSharp5.official.runtime.linux-x64.headless" version="5.1.0.20261125" />
-    <PackageReference Include="SixLabors.ImageSharp.Drawing" Version="2.2.0" />
+    <PackageReference Include="SkiaSharp" version="4.158.0" />
+    <PackageReference Include="SkiaSharp.NativeAssets.Linux" version="4.158.0" />
   </ItemGroup>
 
 </Project>

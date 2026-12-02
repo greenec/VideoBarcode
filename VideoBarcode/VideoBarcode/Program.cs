@@ -1,9 +1,6 @@
 ﻿using System.Text.Json;
 using OpenCvSharp;
-using SixLabors.ImageSharp;
-using SixLabors.ImageSharp.Drawing.Processing;
-using SixLabors.ImageSharp.PixelFormats;
-using SixLabors.ImageSharp.Processing;
+using SkiaSharp;
 using VideoBarcode;
 
 int sampleMsec = 1000;
@@ -82,7 +79,7 @@ static IReadOnlyList<FrameColorData> AverageColorsOfCapture(VideoCapture capture
     return averageColors;
 }
 
-static Color AverageFrameColorHSV(Mat<Vec3b> image)
+static SKColor AverageFrameColorHSV(Mat<Vec3b> image)
 {
     // accumulators for hue, saturation, and value
     int[] hueCounts = new int[360];
@@ -132,7 +129,7 @@ static Color AverageFrameColorHSV(Mat<Vec3b> image)
     }
 
     var (r, g, b) = ColorHelp.HSVtoRGB(hue, saturation, value);
-    return Color.FromRgb((byte)r, (byte)g, (byte)b);
+    return new SKColor((byte)r, (byte)g, (byte)b);
 }
 
 static int[] SmoothArray(int[] inputArr, int factor)
@@ -150,42 +147,49 @@ static int[] SmoothArray(int[] inputArr, int factor)
     return outputArr;
 }
 
-static IReadOnlyList<Color> SummarizeColorsByTime(IReadOnlyList<FrameColorData> frameData)
+static IReadOnlyList<SKColor> SummarizeColorsByTime(IReadOnlyList<FrameColorData> frameData)
 {
     int totalFrames = frameData.Count;
     int numGroups = (frameData.Last().TimestampMillisec / 1_000) + 1;
 
-    var colorGroups = Enumerable.Range(0, numGroups).Select(_ => new List<Bgra32>()).ToList();
+    var colorGroups = Enumerable.Range(0, numGroups).Select(_ => new List<SKColor>()).ToList();
 
     foreach (FrameColorData entry in frameData)
     {
         int second = entry.TimestampMillisec / 1_000;
-        colorGroups[second].Add(entry.Bgra32);
+        colorGroups[second].Add(entry.Color);
     }
 
     return colorGroups.Select(g =>
     {
         if (g.Count == 0)
         {
-            return Color.Black;
+            return SKColor.Empty; // black
         }
 
-        byte averageRed = Convert.ToByte(g.Average(c => c.R));
-        byte averageGreen = Convert.ToByte(g.Average(c => c.G));
-        byte averageBlue = Convert.ToByte(g.Average(c => c.B));
+        byte averageRed = Convert.ToByte(g.Average(c => c.Red));
+        byte averageGreen = Convert.ToByte(g.Average(c => c.Green));
+        byte averageBlue = Convert.ToByte(g.Average(c => c.Blue));
 
-        return Color.FromRgb(averageRed, averageGreen, averageBlue);
+        return new SKColor(averageRed, averageGreen, averageBlue);
     }).ToList();
 }
 
-static void WriteHistogram(string gradientFilePath, IReadOnlyList<Color> colors, int height, int width)
+static void WriteHistogram(string gradientFilePath, IReadOnlyList<SKColor> colors, int height, int width)
 {
-    using Image image = new Image<Bgra32>(width, height);
+    using SKBitmap bitmap = new(new SKImageInfo(width, height));
+    using SKCanvas canvas = new(bitmap);
 
     for (int i = 0; i < colors.Count; i++)
     {
-        image.Mutate(ctx => ctx.Fill(colors[i], new Rectangle(x: i, y: 0, width: 1, height: height)));
+        using var paint = new SKPaint { Color = colors[i] };
+        var rect = new SKRect(left: i, top: 0, right: i + 1, bottom: height);
+
+        canvas.DrawRect(rect, paint);
     }
 
-    image.SaveAsPng(gradientFilePath);
+    using SKImage image = SKImage.FromBitmap(bitmap);
+    using SKData data = image.Encode(SKEncodedImageFormat.Png, 100);
+    using FileStream stream = File.OpenWrite(gradientFilePath);
+    data.SaveTo(stream);
 }
