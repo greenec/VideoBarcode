@@ -4,6 +4,7 @@ using SkiaSharp;
 using VideoBarcode;
 
 int sampleMsec = 1000;
+bool parallelize = true;
 
 string directory = @"/Users/Connor/Desktop/Video Barcode/Her";
 
@@ -32,7 +33,7 @@ if (File.Exists(jsonFilePath))
 }
 else
 {
-    averageColors = AverageColorsOfCapture(capture, sampleMsec);
+    averageColors = AverageColorsOfCapture(capture, sampleMsec, parallelize);
 
     // Serialize the average colors list and write it to a file.
     // Note that this is the "packed" color format used by ImageSharp, different from the bit-shifted ARGB int that System.Drawing.Color uses.
@@ -46,17 +47,17 @@ WriteHistogram(gradientFilePath, summarizedColors, height: summarizedColors.Coun
 
 Console.WriteLine("\nFinished.");
 
-static IReadOnlyList<FrameColorData> AverageColorsOfCapture(VideoCapture capture, int sampleMsec)
+static IReadOnlyList<FrameColorData> AverageColorsOfCapture(VideoCapture capture, int sampleMsec, bool parallelize)
 {
     int captureLengthSeconds = Convert.ToInt32(capture.FrameCount / capture.Fps);
 
     // this list represents the average color of every frame of the video
-    var averageColors = new List<FrameColorData>(capacity: captureLengthSeconds + 1);
+    var averageColorTasks = new List<Task<FrameColorData>>(capacity: captureLengthSeconds + 1);
 
-    // Mat is IDisposable
-    using var image = new Mat<Vec3b>();
     while (true)
     {
+        // Mat is IDisposable
+        var image = new Mat<Vec3b>();
         capture.Read(image);
         if (image.Empty())
         {
@@ -66,7 +67,20 @@ static IReadOnlyList<FrameColorData> AverageColorsOfCapture(VideoCapture capture
         // read PosMsec here, because advancing the time seems to cause the value to decrease until the next capture.Read() call
         int timestampMillis = capture.PosMsec;
 
-        averageColors.Add(new FrameColorData(AverageFrameColorHSV(image), timestampMillis));
+        var averageFrameColorTask = Task.Run(() =>
+        {
+            var frameColorData = new FrameColorData(AverageFrameColorHSV(image), timestampMillis);
+            image.Dispose();
+
+            return frameColorData;
+        });
+        averageColorTasks.Add(averageFrameColorTask);
+
+        if (!parallelize)
+        {
+            // block rather than read the next frame right away
+            averageFrameColorTask.GetAwaiter().GetResult();
+        }
 
         // advance the time to the next sample
         capture.PosMsec += sampleMsec;
@@ -76,7 +90,7 @@ static IReadOnlyList<FrameColorData> AverageColorsOfCapture(VideoCapture capture
         Console.Write($"\rProgress: {string.Format("{0:0.00}", progress * 100.0)}% {TimeSpan.FromMilliseconds(timestampMillis)}");
     }
 
-    return averageColors;
+    return Task.WhenAll(averageColorTasks).Result;
 }
 
 static SKColor AverageFrameColorHSV(Mat<Vec3b> image)
