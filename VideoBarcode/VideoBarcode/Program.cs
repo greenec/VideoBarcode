@@ -1,4 +1,5 @@
-﻿using System.Text.Json;
+﻿using System.Diagnostics;
+using System.Text.Json;
 using OpenCvSharp;
 using SkiaSharp;
 using VideoBarcode;
@@ -16,6 +17,8 @@ if (!File.Exists(videoFilePath))
 {
     throw new FileNotFoundException($"{videoFilePath} not found");
 }
+
+var sw = Stopwatch.StartNew();
 
 // opens the video file (ffmpeg may not be needed as long as the native bindings are available for the platform)
 var capture = new VideoCapture(videoFilePath);
@@ -45,7 +48,7 @@ var summarizedColors = SummarizeColorsByTime(averageColors);
 
 WriteHistogram(gradientFilePath, summarizedColors, height: summarizedColors.Count / 4, width: summarizedColors.Count);
 
-Console.WriteLine("\nFinished.");
+Console.WriteLine($"\nFinished. Took {sw.Elapsed}");
 
 static IReadOnlyList<FrameColorData> AverageColorsOfCapture(VideoCapture capture, int sampleMsec, bool parallelize)
 {
@@ -96,9 +99,9 @@ static IReadOnlyList<FrameColorData> AverageColorsOfCapture(VideoCapture capture
 static SKColor AverageFrameColorHSV(Mat<Vec3b> image)
 {
     // accumulators for hue, saturation, and value
-    int[] hueCounts = new int[360];
-    float[] saturationAccum = new float[360];
-    float[] valueAccum = new float[360];
+    Span<int> hueCounts = stackalloc int[360];
+    Span<float> saturationAccum = stackalloc float[360];
+    Span<float> valueAccum = stackalloc float[360];
 
     int hue;
     float saturation, value;
@@ -125,10 +128,10 @@ static SKColor AverageFrameColorHSV(Mat<Vec3b> image)
     }
 
     // smooth out the hue array by adding neigboring hues
-    var smoothHueCounts = SmoothArray(hueCounts, factor: 10);
+    var smoothHueCounts = SmoothArray(hueCounts, factor: 10, outputBuffer: stackalloc int[hueCounts.Length]);
 
     // compute the average hue, saturation, and value
-    hue = Array.IndexOf(smoothHueCounts, smoothHueCounts.Max());
+    hue = smoothHueCounts.IndexOf(smoothHueCounts.Max());
     saturation = saturationAccum[hue] / hueCounts[hue];
     value = valueAccum[hue] / hueCounts[hue];
 
@@ -146,19 +149,17 @@ static SKColor AverageFrameColorHSV(Mat<Vec3b> image)
     return new SKColor((byte)r, (byte)g, (byte)b);
 }
 
-static int[] SmoothArray(int[] inputArr, int factor)
+static ReadOnlySpan<int> SmoothArray(ReadOnlySpan<int> inputArr, int factor, Span<int> outputBuffer)
 {
-    var outputArr = new int[inputArr.Length];
-
     for (int i = 0; i < inputArr.Length; i++)
     {
         int startIdx = Math.Max(0, i - factor);
         int end = Math.Min(inputArr.Length - 1, i + factor);
 
-        outputArr[i] = inputArr.Skip(startIdx).Take(end - startIdx + 1).Sum();
+        outputBuffer[i] = inputArr.Slice(startIdx, length: end - startIdx + 1).Sum();
     }
 
-    return outputArr;
+    return outputBuffer;
 }
 
 static IReadOnlyList<SKColor> SummarizeColorsByTime(IReadOnlyList<FrameColorData> frameData)
