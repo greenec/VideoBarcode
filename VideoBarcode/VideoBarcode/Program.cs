@@ -1,12 +1,11 @@
-﻿using System.Text.Json;
+﻿using System.Diagnostics;
+using System.Text.Json;
 using OpenCvSharp;
-using SixLabors.ImageSharp;
-using SixLabors.ImageSharp.Drawing.Processing;
-using SixLabors.ImageSharp.PixelFormats;
-using SixLabors.ImageSharp.Processing;
+using SkiaSharp;
 using VideoBarcode;
 
 int sampleMsec = 1000;
+bool parallelize = true;
 
 string directory = @"/Users/Connor/Desktop/Video Barcode/Her";
 
@@ -18,6 +17,8 @@ if (!File.Exists(videoFilePath))
 {
     throw new FileNotFoundException($"{videoFilePath} not found");
 }
+
+var sw = Stopwatch.StartNew();
 
 // opens the video file (ffmpeg may not be needed as long as the native bindings are available for the platform)
 var capture = new VideoCapture(videoFilePath);
@@ -35,7 +36,7 @@ if (File.Exists(jsonFilePath))
 }
 else
 {
-    averageColors = AverageColorsOfCapture(capture, sampleMsec);
+    averageColors = AverageColorsOfCapture(capture, sampleMsec, parallelize);
 
     // Serialize the average colors list and write it to a file.
     // Note that this is the "packed" color format used by ImageSharp, different from the bit-shifted ARGB int that System.Drawing.Color uses.
@@ -47,19 +48,19 @@ var summarizedColors = SummarizeColorsByTime(averageColors);
 
 WriteHistogram(gradientFilePath, summarizedColors, height: summarizedColors.Count / 4, width: summarizedColors.Count);
 
-Console.WriteLine("\nFinished.");
+Console.WriteLine($"\nFinished. Took {sw.Elapsed}");
 
-static IReadOnlyList<FrameColorData> AverageColorsOfCapture(VideoCapture capture, int sampleMsec)
+static IReadOnlyList<FrameColorData> AverageColorsOfCapture(VideoCapture capture, int sampleMsec, bool parallelize)
 {
     int captureLengthSeconds = Convert.ToInt32(capture.FrameCount / capture.Fps);
 
     // this list represents the average color of every frame of the video
-    var averageColors = new List<FrameColorData>(capacity: captureLengthSeconds + 1);
+    var averageColorTasks = new List<Task<FrameColorData>>(capacity: captureLengthSeconds + 1);
 
-    // Mat is IDisposable
-    using var image = new Mat<Vec3b>();
     while (true)
     {
+        // Mat is IDisposable
+        var image = new Mat<Vec3b>();
         capture.Read(image);
         if (image.Empty())
         {
@@ -69,7 +70,20 @@ static IReadOnlyList<FrameColorData> AverageColorsOfCapture(VideoCapture capture
         // read PosMsec here, because advancing the time seems to cause the value to decrease until the next capture.Read() call
         int timestampMillis = capture.PosMsec;
 
-        averageColors.Add(new FrameColorData(AverageFrameColorHSV(image), timestampMillis));
+        var averageFrameColorTask = Task.Run(() =>
+        {
+            var frameColorData = new FrameColorData(AverageFrameColorHSV(image), timestampMillis);
+            image.Dispose();
+
+            return frameColorData;
+        });
+        averageColorTasks.Add(averageFrameColorTask);
+
+        if (!parallelize)
+        {
+            // block rather than read the next frame right away
+            averageFrameColorTask.GetAwaiter().GetResult();
+        }
 
         // advance the time to the next sample
         capture.PosMsec += sampleMsec;
@@ -79,24 +93,27 @@ static IReadOnlyList<FrameColorData> AverageColorsOfCapture(VideoCapture capture
         Console.Write($"\rProgress: {string.Format("{0:0.00}", progress * 100.0)}% {TimeSpan.FromMilliseconds(timestampMillis)}");
     }
 
-    return averageColors;
+    return Task.WhenAll(averageColorTasks).Result;
 }
 
-static Color AverageFrameColorHSV(Mat<Vec3b> image)
+static SKColor AverageFrameColorHSV(Mat<Vec3b> image)
 {
     // accumulators for hue, saturation, and value
-    int[] hueCounts = new int[360];
-    float[] saturationAccum = new float[360];
-    float[] valueAccum = new float[360];
+    Span<int> hueCounts = stackalloc int[360];
+    Span<float> saturationAccum = stackalloc float[360];
+    Span<float> valueAccum = stackalloc float[360];
 
     int hue;
     float saturation, value;
 
     var indexer = image.GetIndexer();
 
-    for (int y = 0; y < image.Height; y++)
+    int height = image.Height;
+    int width = image.Width;
+
+    for (int y = 0; y < height; y++)
     {
-        for (int x = 0; x < image.Width; x++)
+        for (int x = 0; x < width; x++)
         {
             Vec3b pixel = indexer[y, x];
             var (h, s, v) = ColorHelp.RGBtoHSV(pixel.Item2, pixel.Item1, pixel.Item0);
@@ -111,10 +128,10 @@ static Color AverageFrameColorHSV(Mat<Vec3b> image)
     }
 
     // smooth out the hue array by adding neigboring hues
-    var smoothHueCounts = SmoothArray(hueCounts, factor: 10);
+    var smoothHueCounts = SmoothArray(hueCounts, factor: 10, outputBuffer: stackalloc int[hueCounts.Length]);
 
     // compute the average hue, saturation, and value
-    hue = Array.IndexOf(smoothHueCounts, smoothHueCounts.Max());
+    hue = smoothHueCounts.IndexOf(smoothHueCounts.Max());
     saturation = saturationAccum[hue] / hueCounts[hue];
     value = valueAccum[hue] / hueCounts[hue];
 
@@ -129,60 +146,65 @@ static Color AverageFrameColorHSV(Mat<Vec3b> image)
     }
 
     var (r, g, b) = ColorHelp.HSVtoRGB(hue, saturation, value);
-    return Color.FromRgb((byte)r, (byte)g, (byte)b);
+    return new SKColor((byte)r, (byte)g, (byte)b);
 }
 
-static int[] SmoothArray(int[] inputArr, int factor)
+static ReadOnlySpan<int> SmoothArray(ReadOnlySpan<int> inputArr, int factor, Span<int> outputBuffer)
 {
-    var outputArr = new int[inputArr.Length];
-
     for (int i = 0; i < inputArr.Length; i++)
     {
         int startIdx = Math.Max(0, i - factor);
         int end = Math.Min(inputArr.Length - 1, i + factor);
 
-        outputArr[i] = inputArr.Skip(startIdx).Take(end - startIdx + 1).Sum();
+        outputBuffer[i] = inputArr.Slice(startIdx, length: end - startIdx + 1).Sum();
     }
 
-    return outputArr;
+    return outputBuffer;
 }
 
-static IReadOnlyList<Color> SummarizeColorsByTime(IReadOnlyList<FrameColorData> frameData)
+static IReadOnlyList<SKColor> SummarizeColorsByTime(IReadOnlyList<FrameColorData> frameData)
 {
     int totalFrames = frameData.Count;
     int numGroups = (frameData.Last().TimestampMillisec / 1_000) + 1;
 
-    var colorGroups = Enumerable.Range(0, numGroups).Select(_ => new List<Bgra32>()).ToList();
+    var colorGroups = Enumerable.Range(0, numGroups).Select(_ => new List<SKColor>()).ToList();
 
     foreach (FrameColorData entry in frameData)
     {
         int second = entry.TimestampMillisec / 1_000;
-        colorGroups[second].Add(entry.Bgra32);
+        colorGroups[second].Add(entry.Color);
     }
 
     return colorGroups.Select(g =>
     {
         if (g.Count == 0)
         {
-            return Color.Black;
+            return SKColor.Empty; // black
         }
 
-        byte averageRed = Convert.ToByte(g.Average(c => c.R));
-        byte averageGreen = Convert.ToByte(g.Average(c => c.G));
-        byte averageBlue = Convert.ToByte(g.Average(c => c.B));
+        byte averageRed = Convert.ToByte(g.Average(c => c.Red));
+        byte averageGreen = Convert.ToByte(g.Average(c => c.Green));
+        byte averageBlue = Convert.ToByte(g.Average(c => c.Blue));
 
-        return Color.FromRgb(averageRed, averageGreen, averageBlue);
+        return new SKColor(averageRed, averageGreen, averageBlue);
     }).ToList();
 }
 
-static void WriteHistogram(string gradientFilePath, IReadOnlyList<Color> colors, int height, int width)
+static void WriteHistogram(string gradientFilePath, IReadOnlyList<SKColor> colors, int height, int width)
 {
-    using Image image = new Image<Bgra32>(width, height);
+    using SKBitmap bitmap = new(new SKImageInfo(width, height));
+    using SKCanvas canvas = new(bitmap);
 
     for (int i = 0; i < colors.Count; i++)
     {
-        image.Mutate(ctx => ctx.Fill(colors[i], new Rectangle(x: i, y: 0, width: 1, height: height)));
+        using var paint = new SKPaint { Color = colors[i] };
+        var rect = new SKRect(left: i, top: 0, right: i + 1, bottom: height);
+
+        canvas.DrawRect(rect, paint);
     }
 
-    image.SaveAsPng(gradientFilePath);
+    using SKImage image = SKImage.FromBitmap(bitmap);
+    using SKData data = image.Encode(SKEncodedImageFormat.Png, 100);
+    using FileStream stream = File.OpenWrite(gradientFilePath);
+    data.SaveTo(stream);
 }
